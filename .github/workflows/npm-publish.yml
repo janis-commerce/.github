@@ -45,6 +45,11 @@ jobs:
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
+    # id-token lets npm authenticate via trusted publishing (OIDC). If the package has no trusted publisher
+    # configured, npm falls back to NODE_AUTH_TOKEN. Callers must grant `id-token: write` too.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - name: Use Node.js ${{ inputs.node-version }}
