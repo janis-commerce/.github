@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      access:
+        description: npm access level for the package (`public` or `restricted`). Changes the access of an existing package too.
+        required: false
+        type: string
+        default: public
       notify-slack:
         description: Notify the published version to Slack.
         required: false
@@ -78,8 +83,9 @@ jobs:
       - name: Publish to npm
         run: |
           TAG=$(echo "$GITHUB_REF_NAME" | grep -oP '(?<=-)[^-.]+' || echo "")
-          npm publish --tag "${TAG:-latest}" --access public
+          npm publish --tag "${TAG:-latest}" --access "$ACCESS"
         env:
+          ACCESS: ${{ inputs.access }}
           NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
 
   notify-slack:
