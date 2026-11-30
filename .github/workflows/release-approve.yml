@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       leader-teams:
-        description: Comma-separated team slugs allowed to open release pull requests.
+        description: Comma-separated team slugs allowed to open and approve release pull requests.
         required: false
         type: string
         default: back-leaders,apps-leaders,ui-leaders
@@ -18,31 +18,57 @@ jobs:
     name: Approve release
     if: >-
       github.event_name == 'pull_request'
-      && startsWith(github.head_ref, 'release/v')
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.event.pull_request.base.ref == github.event.repository.default_branch
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.body == '/approve')
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
       - uses: actions/create-github-app-token@v2
         id: app
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.app_private_key }}
 
-      - name: Check author
+      - name: Get pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" > /tmp/pr.json
+          jq -r '"number=\(.number)", "head_sha=\(.head.sha)", "base_sha=\(.base.sha)", "head_ref=\(.head.ref)", "author=\(.user.login)"' /tmp/pr.json >> "$GITHUB_OUTPUT"
+          RELEASE=$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg base "$DEFAULT_BRANCH" \
+            '.state == "open" and (.head.ref | startswith("release/v")) and .head.repo.full_name == $repo and .base.ref == $base' /tmp/pr.json)
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Dismiss previous approvals
+        if: steps.pr.outputs.release == 'true' && github.event_name == 'pull_request' && github.event.action == 'synchronize'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" --paginate \
+            --jq ".[] | select(.user.login == \"$BOT\" and .state == \"APPROVED\") | .id" |
+          while read -r REVIEW; do
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$REVIEW/dismissals" -f message="New changes" -f event=DISMISS > /dev/null
+          done
+
+      - uses: actions/checkout@v4
+        if: steps.pr.outputs.release == 'true'
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check leaders
+        if: steps.pr.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ORG: ${{ github.repository_owner }}
           TEAMS: ${{ inputs.leader-teams }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR: ${{ steps.pr.outputs.author }}
           ACTOR: ${{ github.actor }}
         run: |
           is_leader() {
@@ -58,10 +84,11 @@ jobs:
           fi
 
       - name: Check changes
+        if: steps.pr.outputs.release == 'true'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ github.head_ref }}
+          BASE: ${{ steps.pr.outputs.base_sha }}
+          HEAD: ${{ steps.pr.outputs.head_sha }}
+          BRANCH: ${{ steps.pr.outputs.head_ref }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
 
@@ -119,12 +146,18 @@ jobs:
           git show "$HEAD:CHANGELOG.md" | grep -qF "## [$VERSION]" || fail "CHANGELOG.md missing version"
 
       - name: Approve
+        if: steps.pr.outputs.release == 'true' && github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD: ${{ steps.pr.outputs.head_sha }}
         run: |
-          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" -f commit_id="$HEAD" -f event=APPROVE > /dev/null
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha)" != "$HEAD" ]; then
+            echo "::error::Pull request changed, approve again"
+            exit 1
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" \
+            -f commit_id="$HEAD" -f event=APPROVE -f body="Approved by @$GITHUB_ACTOR" > /dev/null
 
   tag:
     name: Tag release
