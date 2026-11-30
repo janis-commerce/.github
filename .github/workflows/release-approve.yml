@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      leader-teams:
+        description: Comma-separated team slugs allowed to open release pull requests.
+        required: false
+        type: string
+        default: back-leaders,apps-leaders,ui-leaders
+    secrets:
+      app_private_key:
+        description: Private key of the release GitHub App.
+        required: true
+
+jobs:
+  approve:
+    name: Approve release
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release/v')
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.app_private_key }}
+
+      - name: Check author
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          TEAMS: ${{ inputs.leader-teams }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          is_leader() {
+            [ "$(gh api "orgs/$ORG/memberships/$1" --jq .role 2> /dev/null)" = admin ] && return 0
+            for team in ${TEAMS//,/ }; do
+              [ "$(gh api "orgs/$ORG/teams/$team/memberships/$1" --jq .state 2> /dev/null)" = active ] && return 0
+            done
+            return 1
+          }
+          if ! is_leader "$AUTHOR" || ! is_leader "$ACTOR"; then
+            echo "::error::Not allowed to release"
+            exit 1
+          fi
+
+      - name: Check changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+
+          FILES=$(git diff --name-only "$BASE...$HEAD")
+          for file in $FILES; do
+            case "$file" in
+              package.json|package-lock.json|CHANGELOG.md) ;;
+              *) fail "Unexpected file: $file" ;;
+            esac
+          done
+          grep -qx package.json <<< "$FILES" || fail "package.json not changed"
+          grep -qx CHANGELOG.md <<< "$FILES" || fail "CHANGELOG.md not changed"
+
+          MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
+          git show "$MERGE_BASE:package.json" > /tmp/old-package.json
+          git show "$HEAD:package.json" > /tmp/new-package.json
+          if git cat-file -e "$HEAD:package-lock.json" 2> /dev/null; then
+            git show "$MERGE_BASE:package-lock.json" > /tmp/old-lock.json
+            git show "$HEAD:package-lock.json" > /tmp/new-lock.json
+          fi
+
+          VERSION=$(node -e '
+            const fs = require("fs");
+            const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
+            const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+            const parse = v => (/^(\d+)\.(\d+)\.(\d+)$/.exec(v) || []).slice(1).map(Number);
+            const fail = message => { console.error(message); process.exit(1); };
+
+            const oldPkg = read("/tmp/old-package.json");
+            const newPkg = read("/tmp/new-package.json");
+            const [from, to] = [parse(oldPkg.version), parse(newPkg.version)];
+            if(to.length !== 3) fail("Invalid version");
+            if(from.length === 3 && (to[0] - from[0] || to[1] - from[1] || to[2] - from[2]) <= 0) fail("Version must be greater");
+            if(!same({ ...oldPkg, version: null }, { ...newPkg, version: null })) fail("package.json changes other than version");
+
+            if(fs.existsSync("/tmp/new-lock.json")) {
+              const strip = lock => {
+                const copy = JSON.parse(JSON.stringify(lock));
+                delete copy.version;
+                if(copy.packages && copy.packages[""]) delete copy.packages[""].version;
+                return copy;
+              };
+              const newLock = read("/tmp/new-lock.json");
+              if(newLock.version !== newPkg.version) fail("package-lock.json version mismatch");
+              if(!same(strip(read("/tmp/old-lock.json")), strip(newLock))) fail("package-lock.json changes other than version");
+            }
+            console.log(newPkg.version);
+          ') || fail "Invalid package changes"
+
+          [ "$BRANCH" = "release/v$VERSION" ] || fail "Branch does not match version"
+
+          if git diff -U0 "$BASE...$HEAD" -- CHANGELOG.md | grep -q '^-[^-]'; then
+            fail "CHANGELOG.md lines removed"
+          fi
+          git show "$HEAD:CHANGELOG.md" | grep -qF "## [$VERSION]" || fail "CHANGELOG.md missing version"
+
+      - name: Approve
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" -f commit_id="$HEAD" -f event=APPROVE > /dev/null
+
+  tag:
+    name: Tag release
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.app_private_key }}
+
+      - name: Create tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          VERSION=$(node -p 'require("./package.json").version')
+          RELEASE_PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq "[.[] | select(.merged_at != null and .head.ref == \"release/v$VERSION\")] | length")
+          if [ "$RELEASE_PR" = 0 ]; then
+            echo "Not a release merge"
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "::error::Tag already exists"
+            exit 1
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" > /dev/null
+          echo "Tagged v$VERSION"
