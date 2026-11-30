@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      cache:
+        description: Cache npm dependencies between runs. Requires a package-lock.json in the repository.
+        required: false
+        type: boolean
+        default: false
       access:
         description: npm access level for the package (`public` or `restricted`). Changes the access of an existing package too.
         required: false
@@ -76,6 +81,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           registry-url: https://registry.npmjs.org/
+          cache: ${{ inputs.cache && 'npm' || '' }}
       # npm >= 11.5.1 is required for trusted publishing (OIDC). Pinned to the 11.x major so a future npm major
       # dropping Node 22 support can't break publishing.
       - name: Update npm
