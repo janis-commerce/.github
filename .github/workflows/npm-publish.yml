@@ -1,9 +1,3 @@
-# Release rules — a version is published to npm only when a tag that follows them is pushed:
-#   vX.Y.Z           final release  -> the tagged commit must be in `master`. Published with the `latest` dist-tag.
-#   vX.Y.Z-<pre>     pre-release    -> the tagged commit must be in `beta` (e.g. v1.2.0-beta.0, v1.2.0-rc.1).
-#                                      Published with the dist-tag taken from <pre> (`beta`, `rc`, `alpha`...).
-# Any other tag name, or a tag on a commit outside those branches, makes the workflow fail before publishing.
-# The `beta` branch doesn't need to exist upfront: create it from master when a pre-release is needed.
 name: NPM Publish
 
 on:
@@ -65,30 +59,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # Enforces the release rules described at the top of this file.
       - name: Check release tag
         env:
           TAG: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
-          if [ "$REF_TYPE" != "tag" ]; then
-            echo "::error::Publishing is only allowed from a tag"
+          [[ "$TAG" == *-* ]] && BRANCH=beta || BRANCH=master
+          if [ "$REF_TYPE" != "tag" ] \
+            || [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH" 2> /dev/null; then
+            echo "::error::Publishing is not allowed from this tag or branch"
             exit 1
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid tag '$TAG'. Use vX.Y.Z for a final release or vX.Y.Z-<pre> for a pre-release (e.g. v1.2.0-beta.0)"
-            exit 1
-          fi
-          if [[ "$TAG" == *-* ]]; then BRANCH=beta; else BRANCH=master; fi
-          if ! git rev-parse --verify --quiet "origin/$BRANCH" > /dev/null; then
-            echo "::error::Tag '$TAG' must be on a commit of the '$BRANCH' branch, which doesn't exist in this repository"
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
-            echo "::error::Tag '$TAG' must be on a commit of the '$BRANCH' branch"
-            exit 1
-          fi
-          echo "Tag '$TAG' is on '$BRANCH', OK to publish"
       - name: Use Node.js ${{ inputs.node-version }}
         uses: actions/setup-node@v4
         with:
