@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: '22.x'
+      install-command:
+        description: Command used to install dependencies before testing/publishing (e.g. `npm ci`, `npm install --legacy-peer-deps`, `yarn install`).
+        required: false
+        type: string
+        default: npm install
       run-lint:
         description: Run `npm run lint` before publishing.
         required: false
@@ -55,13 +60,18 @@ jobs:
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
+    # Prevents two runs from racing against the same tag (e.g. a re-dispatched/duplicate run).
+    # Queued instead of cancelled: the first run should finish publishing uninterrupted.
+    concurrency:
+      group: npm-publish-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
     # id-token lets npm authenticate via trusted publishing (OIDC). If the package has no trusted publisher
     # configured, npm falls back to NODE_AUTH_TOKEN. Callers must grant `id-token: write` too.
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check release tag
@@ -76,18 +86,34 @@ jobs:
             echo "::error::Publishing is not allowed from this tag or branch"
             exit 1
           fi
+      - name: Validate install command
+        env:
+          CMD: ${{ inputs.install-command }}
+        run: |
+          case "$CMD" in
+            "npm install"|"npm ci"|"npm install --legacy-peer-deps"|"yarn install") ;;
+            *)
+              echo "::error::Unsupported install-command: '$CMD'. Allowed: npm install, npm ci, npm install --legacy-peer-deps, yarn install"
+              exit 1
+              ;;
+          esac
       - name: Use Node.js ${{ inputs.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
           registry-url: https://registry.npmjs.org/
           cache: ${{ inputs.cache && 'npm' || '' }}
+          # setup-node auto-enables caching when package.json declares a package manager (via
+          # devEngines or the top-level `packageManager` field), regardless of the `cache` input
+          # above. Tie it explicitly to our own `cache` input so behavior stays deterministic
+          # instead of depending on whether a repo happens to declare that field.
+          package-manager-cache: ${{ inputs.cache }}
       # npm >= 11.5.1 is required for trusted publishing (OIDC). Pinned to the 11.x major so a future npm major
       # dropping Node 22 support can't break publishing.
       - name: Update npm
         run: npm install -g npm@11
       - name: Install dependencies
-        run: npm install
+        run: ${{ inputs.install-command }}
       - name: Lint code
         if: ${{ inputs.run-lint }}
         run: npm run lint
