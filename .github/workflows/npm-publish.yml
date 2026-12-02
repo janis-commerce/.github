@@ -60,6 +60,11 @@ jobs:
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
+    # Ties every publish to the repo's "npm" environment. Matches the trusted publisher config on
+    # npm's side (GitHub Actions provider scoped to this environment), so OIDC publishing only
+    # works from a run authorized through it. If the repo has no "npm" environment yet, GitHub
+    # auto-creates one on first use with no protection rules — safe no-op until configured.
+    environment: npm
     # Prevents two runs from racing against the same tag (e.g. a re-dispatched/duplicate run).
     # Queued instead of cancelled: the first run should finish publishing uninterrupted.
     concurrency:
