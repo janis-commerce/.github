@@ -102,6 +102,17 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Check repo visibility vs npm access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCESS: ${{ inputs.access }}
+        run: |
+          VISIBILITY=$(gh api "repos/${{ github.repository }}" --jq .visibility)
+          if { [ "$VISIBILITY" = "private" ] && [ "$ACCESS" = "public" ]; } || \
+             { [ "$VISIBILITY" = "public" ] && [ "$ACCESS" = "restricted" ]; }; then
+            echo "::error::Repository '${{ github.repository }}' is $VISIBILITY but is being published with access=$ACCESS. Check which one is misconfigured."
+            exit 1
+          fi
       - name: Use Node.js ${{ inputs.node-version }}
         uses: actions/setup-node@v7
         with:
