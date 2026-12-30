@@ -26,8 +26,34 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
 
+      # The npm token that installs the private packages comes from DevOps on each run, for the identity that GitHub signs for
+      # the job: no npm token is stored in GitHub. Without `id-token: write` in the caller, only public packages are installed.
       - name: Install dependencies
-        run: npm install
+        shell: bash
+        env:
+          INSTALL_TOKEN_URL: https://f3xchcv4hi4oqf77b4gxwt7gau0wcpym.lambda-url.us-east-1.on.aws/
+        run: |
+          if [[ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]]; then
+            echo "::notice::The caller workflow does not grant 'id-token: write': installing without access to private packages"
+            npm install
+            exit
+          fi
+
+          identity=$(curl --silent --show-error --fail --retry 5 --max-time 15 \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=janis-devops-install-token" | jq --raw-output --exit-status .value)
+          echo "::add-mask::$identity"
+
+          token=$(curl --silent --show-error --fail --retry 5 --max-time 15 --request POST \
+            --header "Authorization: Bearer $identity" "$INSTALL_TOKEN_URL" | jq --raw-output --exit-status .token)
+          echo "::add-mask::$token"
+
+          umask 077
+          npmrc="$RUNNER_TEMP/install.npmrc"
+          trap 'rm -f "$npmrc"' EXIT
+          echo "//registry.npmjs.org/:_authToken=$token" > "$npmrc"
+
+          NPM_CONFIG_USERCONFIG="$npmrc" npm install
 
       - name: Run coverage
         run: npm run ${{ inputs.coverage-script }}
